@@ -54,6 +54,23 @@ function resolveRand(seed: number | string | undefined): () => number {
  * Seed it (number or date string) for deterministic output — Daily mode and
  * Versus will lean on this; it's seed-ready even though nothing seeds it yet.
  */
+/**
+ * A deterministic, unbounded stream of gameable target colors. Returns a
+ * function that yields the next color on each call — same seed, same sequence,
+ * indefinitely. Speedrun pulls from this so a session is reproducible from its
+ * seed alone (a future shareable-sprint feature can replay it). Uses the same
+ * gameable sat/brightness bias as generateTarget; hues are left fully random
+ * (no per-bucket spread) because a sprint isn't a fixed-length run.
+ */
+export function makeColorStream(seed: number | string): () => HSB {
+  const rand = resolveRand(seed);
+  return () => ({
+    h: rand() * 360,
+    s: 45 + rand() * 50,
+    b: 55 + rand() * 40,
+  });
+}
+
 export function generateRun(seed?: number | string): HSB[] {
   const rand = resolveRand(seed);
   const bucket = 360 / RUN_LENGTH;

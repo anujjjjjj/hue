@@ -1,7 +1,7 @@
 import { getSupabase } from './client';
 import { getPlayerId } from './player';
 
-export type RunMode = 'daily' | 'free' | 'match';
+export type RunMode = 'daily' | 'free' | 'match' | 'speedrun';
 
 export interface SubmitRunInput {
   gameId: string;
@@ -17,12 +17,58 @@ export interface SubmitRunInput {
   gameData?: unknown;
 }
 
-/** Insert a completed run. Returns the inserted row's id, or null if the
- *  backend is unconfigured / the call errored. Never throws; caller treats
- *  null as "skip the leaderboard, the local UX is still authoritative". */
-export async function submitRun(input: SubmitRunInput): Promise<string | null> {
+/** Result envelope for submitRun. The 'match_full' status is the signal the
+ *  caller uses to route the late arrival to the Match Full screen — distinct
+ *  from a generic null/error so we don't swallow a real backend failure as a
+ *  capacity event (and vice versa). */
+export type SubmitRunResult =
+  | { status: 'ok'; runId: string }
+  | { status: 'match_full' }
+  | { status: 'error' }
+  | { status: 'no_backend' };
+
+/** Insert a completed run. Returns a result envelope.
+ *
+ *  For match runs we go through the submit_match_run RPC, which takes a
+ *  per-match advisory lock and atomically rejects late submissions once
+ *  max_players is reached. Non-match runs (Daily, Free Play) keep the
+ *  direct insert — no capacity to enforce.
+ *
+ *  Never throws; the caller treats { status: 'error' } as "skip the
+ *  leaderboard, the local UX is still authoritative" (per BACKEND.md). */
+export async function submitRun(
+  input: SubmitRunInput,
+): Promise<SubmitRunResult> {
   const supabase = getSupabase();
-  if (!supabase) return null;
+  if (!supabase) return { status: 'no_backend' };
+
+  if (input.matchId) {
+    try {
+      const { data, error } = await supabase.rpc('submit_match_run', {
+        p_game_id: input.gameId,
+        p_player_id: getPlayerId(),
+        p_seed: input.seed,
+        p_match_id: input.matchId,
+        p_round_scores: input.roundScores,
+        p_total_score: input.totalScore,
+        p_game_data: input.gameData ?? null,
+      });
+      if (error) {
+        console.warn('[hue] submitRun (match) failed (non-fatal)', error);
+        return { status: 'error' };
+      }
+      // The RPC returns NULL on capacity/expired/missing. Treat that as
+      // the late-arrival signal — the caller will route to Match Full.
+      if (data === null || data === undefined) {
+        return { status: 'match_full' };
+      }
+      return { status: 'ok', runId: data as string };
+    } catch (err) {
+      console.warn('[hue] submitRun (match) threw (non-fatal)', err);
+      return { status: 'error' };
+    }
+  }
+
   try {
     const row = {
       game_id: input.gameId,
@@ -30,7 +76,7 @@ export async function submitRun(input: SubmitRunInput): Promise<string | null> {
       mode: input.mode,
       seed: input.seed,
       date_key: input.dateKey ?? null,
-      match_id: input.matchId ?? null,
+      match_id: null,
       round_scores: input.roundScores,
       total_score: input.totalScore,
       game_data: input.gameData ?? null,
@@ -42,12 +88,12 @@ export async function submitRun(input: SubmitRunInput): Promise<string | null> {
       .single();
     if (error || !data) {
       console.warn('[hue] submitRun failed (non-fatal)', error);
-      return null;
+      return { status: 'error' };
     }
-    return data.id as string;
+    return { status: 'ok', runId: data.id as string };
   } catch (err) {
     console.warn('[hue] submitRun threw (non-fatal)', err);
-    return null;
+    return { status: 'error' };
   }
 }
 

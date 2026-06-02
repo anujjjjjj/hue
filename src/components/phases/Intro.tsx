@@ -6,17 +6,29 @@ import { formatDailyDate, todayUTC } from '../../lib/daily';
 import { loadDaily, type DailyStored } from '../../lib/dailyStorage';
 import { MAX_RUN_SCORE } from '../../lib/run';
 import { track } from '../../lib/analytics';
-import { createMatch } from '../../lib/db/matches';
+import { createMatch, DEFAULT_MAX_PLAYERS } from '../../lib/db/matches';
 import { hasBackend } from '../../lib/db/client';
 import { getNickname } from '../../lib/db/player';
 import { NicknamePrompt } from '../ui/NicknamePrompt';
+import { PlayerCountPicker } from '../ui/PlayerCountPicker';
+import {
+  SPEEDRUN_TIME_TIERS,
+  formatBudgetShort,
+  type SpeedrunTimeBudget,
+} from '../../lib/speedrun';
 
 export function Intro() {
   const startDaily = useGameStore((s) => s.startDaily);
   const startFreePlay = useGameStore((s) => s.startFreePlay);
+  const startSpeedrun = useGameStore((s) => s.startSpeedrun);
   const goToLobby = useGameStore((s) => s.goToLobby);
   const pastDailyDate = useGameStore((s) => s.pastDailyDate);
   const clearPastDailyMessage = useGameStore((s) => s.clearPastDailyMessage);
+  // Seed the tier from the store so returning via "Change time" lands on the
+  // sprint length you just played.
+  const lastBudget = useGameStore((s) => s.speedrunTimeBudget);
+  const [speedrunTier, setSpeedrunTier] =
+    useState<SpeedrunTimeBudget>(lastBudget);
 
   const today = useMemo(() => todayUTC(), []);
   const [daily, setDaily] = useState<DailyStored | null>(() => loadDaily(today));
@@ -25,6 +37,11 @@ export function Intro() {
   // When the user clicks "Create match" without a saved nickname we flip
   // to a focused naming step rather than crashing through with "Anonymous".
   const [namingForMatch, setNamingForMatch] = useState(false);
+  // The "Multiplayer" card expands in-place to reveal the player-count
+  // selector — match size is decided before the match row exists, and we
+  // don't want a separate "configure" step when the choice is one number.
+  const [pickingPlayerCount, setPickingPlayerCount] = useState(false);
+  const [maxPlayers, setMaxPlayers] = useState<number>(DEFAULT_MAX_PLAYERS);
 
   // Re-check storage whenever this screen mounts — e.g. someone hit "Play
   // free" after a completed Daily and bounces back here later.
@@ -36,11 +53,17 @@ export function Intro() {
   // Free Play; never the Daily seed — see spec §7), creates the match row,
   // routes to the Lobby. Debounced via creatingMatch so a double-tap can't
   // produce two matches.
-  // Triggered by the Multiplayer card. We require a nickname before
-  // creating — otherwise the opponent's Incoming screen just says
+  // Triggered by the Multiplayer card. The first tap expands the card to
+  // reveal the player-count selector; the second tap (with the chosen size)
+  // creates the match. The nickname gate sits in front of creation, same
+  // as before — otherwise the opponent's Incoming screen just says
   // "Anonymous is challenging you", which defeats the point.
   function handleMultiplayerClick() {
     if (creatingMatch) return;
+    if (!pickingPlayerCount) {
+      setPickingPlayerCount(true);
+      return;
+    }
     if (!getNickname().trim()) {
       setMatchError(null);
       setNamingForMatch(true);
@@ -62,6 +85,7 @@ export function Intro() {
       gameId: 'hue',
       seed,
       createdByRunId: null,
+      maxPlayers,
     });
     setCreatingMatch(false);
     if (!match) {
@@ -71,7 +95,12 @@ export function Intro() {
       return;
     }
     setNamingForMatch(false);
-    track('match_created', { entry: 'play_together', game_id: 'hue' });
+    setPickingPlayerCount(false);
+    track('match_created', {
+      entry: 'play_together',
+      game_id: 'hue',
+      max_players: maxPlayers,
+    });
     goToLobby(match.id);
   }
 
@@ -127,12 +156,43 @@ export function Intro() {
         />
         <ModeCard
           title="Multiplayer"
-          subtitle="PLAY HEAD-TO-HEAD"
-          state={creatingMatch ? 'CREATING…' : 'CREATE MATCH'}
+          subtitle="PLAY WITH 2 – 8"
+          state={
+            creatingMatch
+              ? 'CREATING…'
+              : pickingPlayerCount
+                ? 'CONTINUE'
+                : 'CREATE MATCH'
+          }
           onClick={handleMultiplayerClick}
           disabled={creatingMatch || !hasBackend()}
         />
+        <div className="flex flex-col gap-2">
+          <ModeCard
+            title="Speedrun"
+            subtitle="MOST POINTS · 60S / 3M / 5M"
+            state="BEGIN SPRINT"
+            onClick={() => startSpeedrun(speedrunTier)}
+          />
+          <SpeedrunTierPicker value={speedrunTier} onChange={setSpeedrunTier} />
+        </div>
       </div>
+
+      {pickingPlayerCount && !namingForMatch && (
+        <div className="mt-6 flex flex-col items-center gap-3">
+          <PlayerCountPicker
+            value={maxPlayers}
+            onChange={setMaxPlayers}
+            disabled={creatingMatch}
+          />
+          <button
+            onClick={() => setPickingPlayerCount(false)}
+            className="font-mono text-[11px] uppercase tracking-[0.22em] text-dimmer transition-colors hover:text-dim"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
 
       {namingForMatch && (
         <div className="mt-8 flex flex-col items-center">
@@ -189,6 +249,39 @@ function ModeCard({
         {state}
       </MonoLabel>
     </button>
+  );
+}
+
+// Three mono tier buttons under the Speedrun card. 60s is the default;
+// tapping selects. Kept quiet — the choice is one tap and reads as metadata,
+// not a second mode picker.
+function SpeedrunTierPicker({
+  value,
+  onChange,
+}: {
+  value: SpeedrunTimeBudget;
+  onChange: (v: SpeedrunTimeBudget) => void;
+}) {
+  return (
+    <div className="flex items-center justify-center gap-2 px-1">
+      {SPEEDRUN_TIME_TIERS.map((tier) => {
+        const selected = tier === value;
+        return (
+          <button
+            key={tier}
+            onClick={() => onChange(tier)}
+            aria-pressed={selected}
+            className={`rounded-full border px-4 py-1.5 font-mono text-[11px] uppercase tracking-[0.18em] transition-colors duration-200 ${
+              selected
+                ? 'border-line-2 bg-bg-3 text-fg'
+                : 'border-line text-dimmer hover:text-dim'
+            }`}
+          >
+            {formatBudgetShort(tier)}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

@@ -5,6 +5,7 @@ import { MonoLabel } from '../ui/MonoLabel';
 import { hsbToHex, type HSB } from '../../lib/color';
 import { MAX_RUN_SCORE, RUN_LENGTH } from '../../lib/run';
 import {
+  clipRunsToCapacity,
   createMatch,
   getMatch,
   getMatchRuns,
@@ -17,6 +18,8 @@ import { shareUrlForMatch } from '../../lib/shareLink';
 import { track } from '../../lib/analytics';
 import { generateRun } from '../../lib/rng';
 import { MatchShareButton } from '../share/MatchShareButton';
+import { MatchLeaderboardShareButton } from '../share/MatchLeaderboardShareButton';
+import { ordinalUpper, rankRuns as rankRunsCore } from '../../lib/leaderboard';
 
 // MatchResults — the climax screen for multiplayer. Two states sharing one
 // data fetch:
@@ -54,22 +57,14 @@ export function MatchResults() {
   // Once-only analytics fire on first full view.
   const completeViewedRef = useRef(false);
 
-  // Initial match fetch (once).
-  useEffect(() => {
-    if (!matchId) return;
-    let cancelled = false;
-    void getMatch(matchId).then((m) => {
-      if (cancelled) return;
-      setMatch(m);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [matchId]);
-
-  // Poll runs with backoff. The interval is recomputed each cycle from the
-  // elapsed wall-clock and a poll-count, so there's no array of timers to
-  // unwind on unmount — just one setTimeout we cancel.
+  // Poll runs AND match with backoff. The interval is recomputed each cycle
+  // from the elapsed wall-clock and a poll-count, so there's no array of
+  // timers to unwind on unmount — just one setTimeout we cancel.
+  //
+  // We re-fetch the match each tick (not just on mount) so the creator's
+  // "Show results now" — which flips match.status to 'full' server-side —
+  // propagates to every other client through the same polling loop instead
+  // of requiring a separate channel.
   const startRef = useRef<number | null>(null);
   useEffect(() => {
     if (!matchId) return;
@@ -77,18 +72,36 @@ export function MatchResults() {
     let pollCount = 0;
     let cancelled = false;
     let timer: number | null = null;
+    // Hold a live copy across ticks so we can use the freshly-fetched
+    // status/cap to decide when to stop. setMatch's React state lags one
+    // render behind; the local copy doesn't.
+    let liveMatch: MatchRow | null = null;
 
     const tick = async () => {
       if (cancelled || !matchId) return;
       try {
-        const next = await getMatchRuns(matchId);
+        const [freshMatch, rawRuns] = await Promise.all([
+          getMatch(matchId),
+          getMatchRuns(matchId),
+        ]);
         if (cancelled) return;
+        if (freshMatch) {
+          liveMatch = freshMatch;
+          setMatch(freshMatch);
+        }
+        // Clip to capacity so a defensive overflow (rare; RPC should
+        // prevent it) doesn't break the leaderboard's "rank of N" math.
+        const cap = liveMatch?.maxPlayers ?? 2;
+        const next = clipRunsToCapacity(rawRuns, cap);
         setRuns(next);
         setOffline(false);
-        // Stop polling once both runs are in — the screen becomes static.
-        if (next.length >= 2) {
-          // First time we see "full": flip the match status (best-effort).
-          if (match && match.status === 'open') {
+        // Stop polling once we're at capacity OR the match status has
+        // flipped to 'full' (creator could have called "Show results now"
+        // before everyone finished).
+        const atCap = next.length >= cap;
+        const closed = liveMatch?.status === 'full';
+        if (atCap || closed) {
+          if (liveMatch && liveMatch.status === 'open' && atCap) {
             void updateMatchStatus(matchId, 'full');
           }
           return;
@@ -113,17 +126,27 @@ export function MatchResults() {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [matchId, match]);
+  }, [matchId]);
 
-  // Decide which player is "me" and which is "the opponent". The opponent
-  // is "any run that isn't mine", not "any run with a different player_id"
-  // — the latter falls apart when two contexts share localStorage (same
-  // browser / same-device testing), where both runs carry the same
-  // player_id and a strict playerId !== myId filter returns null forever.
+  // Decide which player is "me". For 2-player matches we also pick "the
+  // opponent" as "any run that isn't mine" — see the same-device testing
+  // comment below. For 3+ matches we use the full participants list.
   const myId = getPlayerId();
   const myRun = runs?.find((r) => r.playerId === myId) ?? null;
   const oppRun = runs?.find((r) => r !== myRun) ?? null;
-  const bothIn = !!myRun && !!oppRun;
+  const maxPlayers = match?.maxPlayers ?? 2;
+
+  // The complete view trips when this match has either filled to capacity
+  // OR been closed early by the creator's "Show results now" button (which
+  // flips match.status to 'full' before we hit the cap). Either signal,
+  // combined with our own run being in, is enough to transition.
+  //
+  // For 2-player matches both conditions reduce to the original behaviour
+  // ("both runs in"), so the existing duel UX is preserved exactly.
+  const atCapacity = !!runs && runs.length >= maxPlayers;
+  const closedEarly = match?.status === 'full';
+  const bothIn = !!myRun && (atCapacity || closedEarly);
+  const isCreator = !!match && match.createdBy === myId;
 
   // Pre-load opponent nickname as soon as we have one.
   useEffect(() => {
@@ -148,19 +171,36 @@ export function MatchResults() {
     return undefined;
   }, [bothIn]);
 
-  // Fire the once-only "complete viewed" analytics event.
+  // Fire the once-only "complete viewed" analytics event. Works for both
+  // 2-player and 3+ player layouts — rank is computed via the same
+  // rankRuns helper the leaderboard uses, so 2-player ties land on rank 1
+  // for both players (is_winner = true for ties, mirroring the TIE
+  // verdict). For duels we also keep the legacy `result` + `score_diff`
+  // props so historical dashboards keep working.
   useEffect(() => {
-    if (!showComplete || !myRun || !oppRun || completeViewedRef.current) return;
+    if (!showComplete || !myRun || !runs || completeViewedRef.current) return;
     completeViewedRef.current = true;
-    const diff = myRun.totalScore - oppRun.totalScore;
-    const result =
-      Math.abs(diff) < 0.05 ? 'tied' : diff > 0 ? 'won' : 'lost';
-    track('match_complete_viewed', {
+    const ranked = rankRuns(runs);
+    const myRanked = ranked.find((r) => r.run.playerId === myId);
+    const rank = myRanked?.rank ?? null;
+    const participantCount = ranked.length;
+    const isWinner = rank === 1;
+
+    const props: Record<string, string | number | boolean | null> = {
       game_id: 'hue',
-      result,
-      score_diff: Number(diff.toFixed(2)),
-    });
-  }, [showComplete, myRun, oppRun]);
+      participant_count: participantCount,
+      player_rank: rank,
+      is_winner: isWinner,
+    };
+    // Legacy 2-player props — preserved so existing dashboards keep working.
+    if (maxPlayers === 2 && oppRun) {
+      const diff = myRun.totalScore - oppRun.totalScore;
+      props.result =
+        Math.abs(diff) < 0.05 ? 'tied' : diff > 0 ? 'won' : 'lost';
+      props.score_diff = Number(diff.toFixed(2));
+    }
+    track('match_complete_viewed', props);
+  }, [showComplete, myRun, oppRun, runs, myId, maxPlayers]);
 
   if (!matchId) return null;
 
@@ -185,8 +225,21 @@ export function MatchResults() {
           offline={offline}
           matchId={matchId}
           finishedCount={runs?.length ?? (myRun ? 1 : 0)}
-          totalPlayers={match?.maxPlayers ?? 2}
+          totalPlayers={maxPlayers}
+          isCreator={isCreator}
           onLeave={goToIntro}
+          onCloseEarly={async () => {
+            if (!matchId) return;
+            track('match_closed_early', {
+              game_id: 'hue',
+              participant_count: runs?.length ?? 0,
+              max_players: maxPlayers,
+            });
+            await updateMatchStatus(matchId, 'full');
+            // The next poll will see status='full' and trip the complete
+            // transition; we don't preemptively flip local state here so
+            // there's a single path to "complete" (the polling loop).
+          }}
         />
       </div>
       <div
@@ -197,15 +250,28 @@ export function MatchResults() {
           pointerEvents: showComplete ? 'auto' : 'none',
         }}
       >
-        {bothIn && (
-          <CompleteState
-            matchId={matchId}
-            myName={myName}
-            oppName={oppName}
-            myRun={myRun!}
-            oppRun={oppRun!}
-          />
-        )}
+        {bothIn &&
+          (maxPlayers === 2 ? (
+            // 2-player duel — the existing layout, untouched (per CLAUDE.md
+            // and spec §4: do not refactor, do not extract, leave it).
+            <CompleteState
+              matchId={matchId}
+              myName={myName}
+              oppName={oppName}
+              myRun={myRun!}
+              oppRun={oppRun!}
+            />
+          ) : (
+            // 3+ players — the editorial leaderboard. Built as a sibling
+            // rather than a unified abstraction (spec §9: mild duplication
+            // beats premature unification).
+            <LeaderboardState
+              matchId={matchId}
+              match={match}
+              myId={myId}
+              runs={runs ?? []}
+            />
+          ))}
       </div>
     </div>
   );
@@ -222,7 +288,9 @@ function WaitingState({
   matchId,
   finishedCount,
   totalPlayers,
+  isCreator,
   onLeave,
+  onCloseEarly,
 }: {
   opponentName: string;
   myScore: number;
@@ -230,10 +298,19 @@ function WaitingState({
   matchId: string;
   finishedCount: number;
   totalPlayers: number;
+  isCreator: boolean;
   onLeave: () => void;
+  onCloseEarly: () => Promise<void> | void;
 }) {
   const [copied, setCopied] = useState(false);
+  // Inline "Show results now" confirm. Modal would feel heavier than this
+  // screen deserves — a small confirm panel slid into the CTA row reads
+  // calmer and fits the editorial language.
+  const [confirmingClose, setConfirmingClose] = useState(false);
+  const [closing, setClosing] = useState(false);
   const url = shareUrlForMatch(matchId);
+
+  const isDuel = totalPlayers === 2;
 
   async function handleCopy() {
     try {
@@ -245,13 +322,33 @@ function WaitingState({
     }
   }
 
+  async function handleConfirmClose() {
+    if (closing) return;
+    setClosing(true);
+    try {
+      await onCloseEarly();
+    } finally {
+      setClosing(false);
+      setConfirmingClose(false);
+    }
+  }
+
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 text-center">
       <MonoLabel className="text-dim" tracking={0.3}>
         Match in progress
       </MonoLabel>
-      <h1 className="mt-6 max-w-[18ch] font-serif font-medium leading-[1.0] tracking-[-0.03em] text-[clamp(36px,7vw,68px)]">
-        Waiting for <em className="italic text-dim">{opponentName}</em>…
+      <h1 className="mt-6 max-w-[20ch] font-serif font-medium leading-[1.0] tracking-[-0.03em] text-[clamp(36px,7vw,68px)]">
+        {isDuel ? (
+          <>
+            Waiting for{' '}
+            <em className="italic text-dim">{opponentName}</em>…
+          </>
+        ) : (
+          <>
+            Waiting for <em className="italic text-dim">others</em>…
+          </>
+        )}
       </h1>
 
       <div className="mt-8 flex items-baseline gap-2">
@@ -266,13 +363,13 @@ function WaitingState({
       <div className="mt-10 flex items-center gap-3">
         <PulsingDot />
         <MonoLabel className="text-dim" tracking={0.28}>
-          {finishedCount} of {totalPlayers} finished
+          {finishedCount} OF {totalPlayers} FINISHED
         </MonoLabel>
       </div>
 
       <p className="mt-6 max-w-[44ch] font-sans text-[15px] leading-[1.55] text-dim">
-        This page will update when they finish. You can leave and come back
-        via the same link.
+        This page will update when {isDuel ? 'they finish' : 'they finish'}.
+        You can leave and come back via the same link.
       </p>
 
       {offline && (
@@ -289,6 +386,43 @@ function WaitingState({
           Play something else
         </Button>
       </div>
+
+      {/* Creator-only early-close affordance. Hidden on 2-player matches —
+          the dramatic duel wait is decided design (see CLAUDE.md). */}
+      {!isDuel && isCreator && !confirmingClose && finishedCount >= 2 && (
+        <div className="mt-6">
+          <button
+            onClick={() => setConfirmingClose(true)}
+            className="font-mono text-[11px] uppercase tracking-[0.22em] text-dimmer transition-colors hover:text-dim"
+          >
+            Show results now ›
+          </button>
+        </div>
+      )}
+
+      {!isDuel && isCreator && confirmingClose && (
+        <div className="mt-6 flex max-w-[420px] flex-col items-center gap-3 rounded-lg border border-line bg-bg-2 px-5 py-4">
+          <MonoLabel className="text-dim" tracking={0.28}>
+            Close the match?
+          </MonoLabel>
+          <p className="font-sans text-[14px] leading-[1.5] text-dim">
+            Finalize the match with the {finishedCount} player
+            {finishedCount === 1 ? '' : 's'} who finished?
+          </p>
+          <div className="flex items-center gap-3">
+            <Button onClick={handleConfirmClose} disabled={closing}>
+              {closing ? 'Closing…' : 'Yes, close now'}
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => setConfirmingClose(false)}
+              disabled={closing}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -408,10 +542,18 @@ function CompleteState({
       gameId: 'hue',
       seed,
       createdByRunId: null,
+      // Carry the prior match's size forward so a 4-player group rematching
+      // doesn't accidentally collapse into a duel. The creator can change
+      // size by going back to Intro instead.
+      maxPlayers: match?.maxPlayers,
     });
     setCreatingRematch(false);
     if (!fresh) return;
-    track('match_created', { entry: 'play_together', game_id: 'hue' });
+    track('match_created', {
+      entry: 'play_together',
+      game_id: 'hue',
+      max_players: fresh.maxPlayers,
+    });
     goToLobby(fresh.id);
   }
 
@@ -575,4 +717,263 @@ function MatchShareSlot(props: {
   pairs: RoundPair[];
 }) {
   return <MatchShareButton {...props} />;
+}
+
+/* ----------------------------------------------------------------------- */
+/* Leaderboard — 3+ player results layout                                  */
+/* ----------------------------------------------------------------------- */
+
+// Rank type — the file uses the shared rankRuns helper from lib/leaderboard;
+// this local alias just narrows it to MatchRunRow so call sites read cleanly.
+type RankedRun = { run: MatchRunRow; rank: number };
+const rankRuns = (runs: MatchRunRow[]): RankedRun[] => rankRunsCore(runs);
+
+function LeaderboardState({
+  matchId,
+  match,
+  myId,
+  runs,
+}: {
+  matchId: string;
+  match: MatchRow | null;
+  myId: string;
+  runs: MatchRunRow[];
+}) {
+  const goToIntro = useGameStore((s) => s.goToIntro);
+  const goToLobby = useGameStore((s) => s.goToLobby);
+  const [creatingRematch, setCreatingRematch] = useState(false);
+
+  // Fetch nicknames for all participants. Anonymous (empty nickname) is
+  // accepted and rendered as "Anonymous" rather than blank — the player
+  // probably hit Create match without setting a name first via the
+  // NicknamePrompt gate, which is supposed to prevent this but doesn't on
+  // the joiner path if the joiner never sets one.
+  const [nicknames, setNicknames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all(
+      runs.map((r) =>
+        fetchPlayerNickname(r.playerId).then((n) => [r.playerId, n] as const),
+      ),
+    ).then((pairs) => {
+      if (cancelled) return;
+      const map: Record<string, string> = {};
+      for (const [id, n] of pairs) map[id] = n;
+      setNicknames(map);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [runs]);
+
+  const ranked = useMemo(() => rankRuns(runs), [runs]);
+
+  // Find current player's rank for the verdict line. Tie-aware via rankRuns.
+  const myRanked = ranked.find((r) => r.run.playerId === myId);
+  const myRank = myRanked?.rank ?? null;
+  const myScore = myRanked?.run.totalScore ?? 0;
+
+  // Differential: rank 1 → gap to second; rank 2+ → gap to leader.
+  // For ties at rank 1, both "leaders" tie at the top so the gap line
+  // becomes "Tied at top" rather than +0.0 (which would read as wrong).
+  const leaders = ranked.filter((r) => r.rank === 1);
+  const sharedLeader = leaders.length > 1;
+  const secondPlace = ranked.find((r) => r.rank !== 1);
+  let diffLine: string | null = null;
+  if (myRanked) {
+    if (myRank === 1 && sharedLeader) {
+      diffLine = `Tied at top`;
+    } else if (myRank === 1 && secondPlace) {
+      const gap = myScore - secondPlace.run.totalScore;
+      diffLine = `+${gap.toFixed(1)} ahead`;
+    } else if (myRank !== 1 && leaders[0]) {
+      const gap = leaders[0].run.totalScore - myScore;
+      diffLine = `−${gap.toFixed(1)} from leader`;
+    }
+  }
+
+  async function handleNewMatch() {
+    if (creatingRematch) return;
+    track('match_new_match_clicked');
+    setCreatingRematch(true);
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    const seed = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+      '',
+    );
+    const fresh = await createMatch({
+      gameId: 'hue',
+      seed,
+      createdByRunId: null,
+      maxPlayers: match?.maxPlayers,
+    });
+    setCreatingRematch(false);
+    if (!fresh) return;
+    track('match_created', {
+      entry: 'play_together',
+      game_id: 'hue',
+      max_players: fresh.maxPlayers,
+    });
+    goToLobby(fresh.id);
+  }
+
+  const totalParticipants = ranked.length;
+  const expectedPlayers = match?.maxPlayers ?? totalParticipants;
+  const closedShort = totalParticipants < expectedPlayers;
+
+  return (
+    <div className="flex h-full w-full flex-col items-center overflow-y-auto px-6 py-10 sm:py-14">
+      <MonoLabel className="text-dim" tracking={0.3}>
+        Match complete
+      </MonoLabel>
+
+      {closedShort && (
+        <MonoLabel className="mt-3 text-dimmer" tracking={0.22}>
+          Closed early · {totalParticipants} of {expectedPlayers} played
+        </MonoLabel>
+      )}
+
+      {/* Column header (mono dim, single line). The actual rows put round
+          scores below the name+total line, so the header reads as a hint
+          rather than a strict 4-column lockup. */}
+      <div className="mt-8 w-full max-w-[560px] border-b border-line px-3 pb-2 sm:px-4">
+        <MonoLabel className="text-dimmer" tracking={0.26}>
+          Rank · Player · Rounds · Total
+        </MonoLabel>
+      </div>
+
+      <div className="w-full max-w-[560px]">
+        {ranked.map(({ run, rank }) => (
+          <LeaderboardRow
+            key={run.id}
+            rank={rank}
+            run={run}
+            name={nicknames[run.playerId] || 'Anonymous'}
+            isMe={run.playerId === myId}
+            isLeader={rank === 1}
+          />
+        ))}
+      </div>
+
+      {/* Placement verdict + differential — spec §4 (placement verdict line) */}
+      {myRanked && (
+        <div className="mt-10 text-center">
+          <h2 className="font-serif font-medium leading-none tracking-[-0.03em] text-[clamp(40px,7.5vw,72px)]">
+            {ordinalUpper(myRank!)}{' '}
+            <span className="text-dim">OF</span> {totalParticipants}
+          </h2>
+          {diffLine && (
+            <MonoLabel className="mt-3 inline-block text-dim" tracking={0.28}>
+              {diffLine}
+            </MonoLabel>
+          )}
+        </div>
+      )}
+
+      <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
+        <Button onClick={handleNewMatch} disabled={creatingRematch}>
+          {creatingRematch ? 'Creating…' : 'New match'}
+        </Button>
+        <Button variant="ghost" onClick={goToIntro}>
+          Play again
+        </Button>
+        <LeaderboardShareSlot
+          matchId={matchId}
+          match={match}
+          ranked={ranked}
+          nicknames={nicknames}
+          myId={myId}
+        />
+      </div>
+    </div>
+  );
+}
+
+function LeaderboardRow({
+  rank,
+  run,
+  name,
+  isMe,
+  isLeader,
+}: {
+  rank: number;
+  run: MatchRunRow;
+  name: string;
+  isMe: boolean;
+  isLeader: boolean;
+}) {
+  return (
+    <div
+      className={[
+        'border-b border-line px-3 py-4 sm:px-4 sm:py-5',
+        // Current player tint — slightly lighter than the page bg so the
+        // row reads as "this is me" at a glance without competing with
+        // the leader's citron dot.
+        isMe ? 'bg-fg/[0.025]' : '',
+      ].join(' ')}
+    >
+      {/* Main row: rank · name · total */}
+      <div className="flex items-baseline gap-3">
+        <span className="flex w-10 shrink-0 items-center gap-1.5">
+          {isLeader && (
+            <span
+              aria-label="leader"
+              className="h-2 w-2 rounded-full bg-citron"
+            />
+          )}
+          <span className="font-serif text-[24px] leading-none tabular-nums text-fg">
+            {rank}
+          </span>
+        </span>
+        <span className="min-w-0 flex-1 truncate font-sans text-[15px] leading-tight text-fg">
+          {name}
+          {isMe && (
+            <span className="ml-2 font-mono text-[10.5px] uppercase tracking-[0.22em] text-dimmer">
+              · YOU
+            </span>
+          )}
+        </span>
+        <span
+          className={[
+            'shrink-0 font-serif text-[24px] leading-none tabular-nums',
+            isLeader ? 'font-medium text-fg' : 'text-fg',
+          ].join(' ')}
+        >
+          {run.totalScore.toFixed(1)}
+        </span>
+      </div>
+      {/* Round breakdown — mono dim, indented to align with name. Wraps
+          gracefully on narrow viewports because each cell carries its own
+          min-width and the row uses flex-wrap. */}
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 pl-[52px] font-mono text-[11.5px] tabular-nums text-dim">
+        {run.roundScores.map((s, i) => (
+          <span key={i} className="min-w-[28px] text-left">
+            {Number(s).toFixed(1)}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function LeaderboardShareSlot({
+  matchId,
+  ranked,
+  nicknames,
+  myId,
+}: {
+  matchId: string;
+  match: MatchRow | null;
+  ranked: RankedRun[];
+  nicknames: Record<string, string>;
+  myId: string;
+}) {
+  return (
+    <MatchLeaderboardShareButton
+      matchId={matchId}
+      ranked={ranked}
+      nicknames={nicknames}
+      myId={myId}
+    />
+  );
 }

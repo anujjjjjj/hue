@@ -10,6 +10,14 @@ const MATCH_ID_RE = new RegExp(`^[${ALPHABET}]{${MATCH_ID_LENGTH}}$`);
 
 const EXPIRY_DAYS = 30;
 
+/** Match size bounds, enforced in createMatch and surfaced to the
+ *  player-count selector in the two creation flows. The selector default
+ *  (4) lives in the UI, not here — DEFAULT_MAX_PLAYERS is the fallback for
+ *  legacy callers that don't pass a value. */
+export const MIN_MAX_PLAYERS = 2;
+export const MAX_MAX_PLAYERS = 8;
+export const DEFAULT_MAX_PLAYERS = 4;
+
 export type MatchStatus = 'open' | 'full' | 'expired';
 
 export interface MatchRow {
@@ -41,6 +49,10 @@ export interface CreateMatchInput {
   /** For "Challenge after I played": the just-finished Free Play run's id.
    *  Null/omitted for "Play together". */
   createdByRunId?: string | null;
+  /** Match size. Clamped to [MIN_MAX_PLAYERS, MAX_MAX_PLAYERS]; defaults to
+   *  DEFAULT_MAX_PLAYERS for callers that don't pass a value. Once a match
+   *  exists, this is immutable — there is no resize action. */
+  maxPlayers?: number;
 }
 
 /** Generate a fresh match id. Module-level so tests can mock crypto if needed. */
@@ -61,6 +73,19 @@ export function normalizeMatchId(raw: string): string | null {
   return MATCH_ID_RE.test(upper) ? upper : null;
 }
 
+/** Clamp/validate maxPlayers into the supported range. Non-integer or
+ *  out-of-range values snap to DEFAULT_MAX_PLAYERS rather than rejecting,
+ *  so creation never fails on a bad caller — UI sources should constrain
+ *  to the selector before calling this. */
+function normalizeMaxPlayers(raw: number | undefined): number {
+  if (raw === undefined || raw === null) return DEFAULT_MAX_PLAYERS;
+  const n = Math.floor(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_PLAYERS;
+  if (n < MIN_MAX_PLAYERS) return MIN_MAX_PLAYERS;
+  if (n > MAX_MAX_PLAYERS) return MAX_MAX_PLAYERS;
+  return n;
+}
+
 /** Insert a new match with retry-on-conflict (capped at 3 attempts). */
 export async function createMatch(
   input: CreateMatchInput,
@@ -71,6 +96,7 @@ export async function createMatch(
     Date.now() + EXPIRY_DAYS * 24 * 60 * 60 * 1000,
   ).toISOString();
   const createdBy = getPlayerId();
+  const maxPlayers = normalizeMaxPlayers(input.maxPlayers);
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const id = generateMatchId();
@@ -84,7 +110,7 @@ export async function createMatch(
           created_by: createdBy,
           created_by_run_id: input.createdByRunId ?? null,
           status: 'open',
-          max_players: 2,
+          max_players: maxPlayers,
           expires_at: expiresAt,
         })
         .select('*')
@@ -189,6 +215,32 @@ export function isMatchExpired(match: MatchRow): boolean {
   if (match.status === 'expired') return true;
   if (!match.expiresAt) return false;
   return new Date(match.expiresAt).getTime() < Date.now();
+}
+
+/** True if the match is at or above its capacity. Either the status flag
+ *  ('full') or the live participant count answers it — we accept both so
+ *  the call sites don't race against the open→full transition. */
+export function isMatchFull(match: MatchRow, runCount: number): boolean {
+  if (match.status === 'full') return true;
+  return runCount >= match.maxPlayers;
+}
+
+/** Sort match runs by completion order (created_at ASC) and clip to the
+ *  match's capacity. Defensive against the rare case where the race fix
+ *  RPC was bypassed or run from a stale schema and extra rows snuck in —
+ *  the results screen should never break because of an unexpected extra
+ *  run. */
+export function clipRunsToCapacity(
+  runs: MatchRunRow[],
+  maxPlayers: number,
+): MatchRunRow[] {
+  if (runs.length <= maxPlayers) return runs;
+  // Stable order by createdAt, then by id as a tiebreaker.
+  const sorted = [...runs].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+    return a.id < b.id ? -1 : 1;
+  });
+  return sorted.slice(0, maxPlayers);
 }
 
 function rowToMatch(row: Record<string, unknown>): MatchRow {
