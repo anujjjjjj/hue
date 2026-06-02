@@ -3,6 +3,8 @@
 // device — same colors, same puzzle. Build Spec 04 (Versus) will piggyback
 // on this same pattern with a ?seed= variant.
 
+import { ordinalLower } from './leaderboard';
+
 export function shareUrlForDaily(date: string, origin?: string): string {
   const o =
     origin ?? (typeof window !== 'undefined' ? window.location.origin : '');
@@ -46,4 +48,27 @@ export function buildMatchShareCaption(
   if (outcome === 'won') return `Beat ${opp} in Hue · ${me} to ${them}`;
   if (outcome === 'lost') return `Almost beat ${opp} in Hue · ${me} to ${them}`;
   return `Tied ${opp} in Hue · ${me}`;
+}
+
+/** Speedrun caption — Web Share text only; the image carries the run. Voice
+ *  matches the others: no emoji, no exclamation. Time is the raw budget in
+ *  seconds, per spec §6 ("in [time]s"). */
+export function buildSpeedrunShareCaption(
+  total: number,
+  timeBudgetSec: number,
+  roundCount: number,
+): string {
+  return `Sprinted ${total.toFixed(1)} in ${timeBudgetSec}s on Hue · ${roundCount} rounds`;
+}
+
+/** N-player (3+) caption — Web Share text only; the image carries the
+ *  leaderboard itself. Mirrors the duel-card voice: no exclamations, no
+ *  emoji, just the placement. */
+export function buildLeaderboardShareCaption(
+  rank: number,
+  participantCount: number,
+): string {
+  const ord = ordinalLower(rank);
+  if (rank === 1) return `Won my Hue match · 1st of ${participantCount}`;
+  return `Came ${ord} of ${participantCount} in Hue`;
 }

@@ -11,11 +11,12 @@ import {
 } from '../../lib/daily';
 import { ShareButton } from '../share/ShareButton';
 import { track } from '../../lib/analytics';
-import { createMatch } from '../../lib/db/matches';
+import { createMatch, DEFAULT_MAX_PLAYERS } from '../../lib/db/matches';
 import { attachRunToMatch } from '../../lib/db/runs';
 import { hasBackend } from '../../lib/db/client';
 import { getNickname } from '../../lib/db/player';
 import { NicknamePrompt } from '../ui/NicknamePrompt';
+import { PlayerCountPicker } from '../ui/PlayerCountPicker';
 
 const TOTAL_COUNT_UP_MS = 1400;
 const ROW_STAGGER_MS = 80;
@@ -38,6 +39,11 @@ export function Summary() {
   // Same JIT-naming gate as Intro's Create match: don't ship Anonymous
   // matches into a friend's inbox.
   const [namingForChallenge, setNamingForChallenge] = useState(false);
+  // Match-size selector for the "Challenge a friend" flow, mirroring Intro.
+  // First tap on the button reveals the picker; second tap (with the chosen
+  // size) creates the match.
+  const [pickingPlayerCount, setPickingPlayerCount] = useState(false);
+  const [maxPlayers, setMaxPlayers] = useState<number>(DEFAULT_MAX_PLAYERS);
 
   const [shownTotal, setShownTotal] = useState(0);
   const startRef = useRef<number | null>(null);
@@ -85,6 +91,10 @@ export function Summary() {
 
   function handleChallengeClick() {
     if (challenging || !canChallenge) return;
+    if (!pickingPlayerCount) {
+      setPickingPlayerCount(true);
+      return;
+    }
     if (!getNickname().trim()) {
       setChallengeError(null);
       setNamingForChallenge(true);
@@ -103,6 +113,7 @@ export function Summary() {
       gameId: 'hue',
       seed: run.seed,
       createdByRunId: freeRunId,
+      maxPlayers,
     });
     if (!match) {
       setChallenging(false);
@@ -122,12 +133,17 @@ export function Summary() {
       );
       return;
     }
-    track('match_created', { entry: 'challenge_after', game_id: 'hue' });
+    track('match_created', {
+      entry: 'challenge_after',
+      game_id: 'hue',
+      max_players: maxPlayers,
+    });
     // The attached Free Play run is now a match participant — the creator's
     // submission is "in" by virtue of attach, so log it under the same event
     // we'd fire for an in-match run submission.
     track('match_run_submitted', { game_id: 'hue', is_creator: true });
     setNamingForChallenge(false);
+    setPickingPlayerCount(false);
     goToLobby(match.id);
   }
 
@@ -169,12 +185,32 @@ export function Summary() {
               onClick={handleChallengeClick}
               disabled={!canChallenge || challenging}
             >
-              {challenging ? 'Creating…' : 'Challenge a friend'}
+              {challenging
+                ? 'Creating…'
+                : pickingPlayerCount
+                  ? 'Continue'
+                  : 'Challenge a friend'}
             </Button>
             <ShareButton />
           </>
         )}
       </div>
+
+      {pickingPlayerCount && !namingForChallenge && (
+        <div className="mt-6 flex flex-col items-center gap-3">
+          <PlayerCountPicker
+            value={maxPlayers}
+            onChange={setMaxPlayers}
+            disabled={challenging}
+          />
+          <button
+            onClick={() => setPickingPlayerCount(false)}
+            className="font-mono text-[11px] uppercase tracking-[0.22em] text-dimmer transition-colors hover:text-dim"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
 
       {namingForChallenge && (
         <div className="mt-6 flex flex-col items-center">

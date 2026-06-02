@@ -9,6 +9,7 @@
 import { hsbToHex, type HSB } from './color';
 import { formatDailyDate } from './daily';
 import { MAX_RUN_SCORE } from './run';
+import { formatBudgetShort } from './speedrun';
 import type { RunRoundEntry } from '../store/gameStore';
 
 export type ShareMode = 'daily' | 'free';
@@ -460,9 +461,14 @@ function drawMatchRows(
   const myPairX = rowContentX;
   const theirPairX = rowContentX + pairW + centerGap;
 
-  // Scores live just inside each pair edge — tight to the data they label.
-  const myScoreX = myPairX + pairW + 18;
-  const theirScoreX = theirPairX - 18;
+  // Scores live just outside each pair, on the outer edge of the row — my
+  // score left of my pair, their score right of theirs. Placing both in the
+  // centre gap collided them (it's only `centerGap` wide); the outer margins
+  // are empty and symmetric, so the numbers get room and stay tied to the
+  // player they label.
+  const scoreGap = 22;
+  const myScoreX = myPairX - scoreGap; // right-aligned
+  const theirScoreX = theirPairX + pairW + scoreGap; // left-aligned
 
   for (let i = 0; i < count; i++) {
     const r = rounds[i];
@@ -521,10 +527,10 @@ function drawMatchRows(
     const oppWon = r.oppScore > r.myScore + 0.0001;
     ctx.font = `500 24px ${FONT_SERIF}`;
     ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
+    ctx.textAlign = 'right';
     ctx.fillStyle = myWon ? COLORS.fg : oppWon ? COLORS.dimmer : COLORS.dim;
     ctx.fillText(r.myScore.toFixed(1), myScoreX, y + rowH / 2);
-    ctx.textAlign = 'right';
+    ctx.textAlign = 'left';
     ctx.fillStyle = oppWon ? COLORS.fg : myWon ? COLORS.dimmer : COLORS.dim;
     ctx.fillText(r.oppScore.toFixed(1), theirScoreX, y + rowH / 2);
   }
@@ -583,6 +589,354 @@ function roundRect(
   ctx.lineTo(x, y + r);
   ctx.quadraticCurveTo(x, y, x + r, y);
   ctx.closePath();
+}
+
+/* ----------------------------------------------------------------------- */
+/* Multiplayer leaderboard variant (3+ players)                            */
+/* ----------------------------------------------------------------------- */
+
+export interface LeaderboardShareRow {
+  rank: number;
+  name: string;
+  total: number;
+  isMe: boolean;
+  isLeader: boolean;
+}
+
+export interface LeaderboardShareCardInput {
+  rows: LeaderboardShareRow[];
+  /** The current player's placement, e.g. "2ND OF 4". */
+  placement: string;
+  /** Total participating players for the meta line. */
+  participantCount: number;
+  domain?: string;
+}
+
+/** Render the 3+ player leaderboard share card. Same 1200×630 canvas as the
+ *  duel card. Per-round breakdown is intentionally omitted — at thumbnail
+ *  size the rounds are unreadable; rank+name+total is the story. */
+export async function renderLeaderboardShareCard(
+  input: LeaderboardShareCardInput,
+): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+  await ensureFontsReady();
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W * SCALE;
+  canvas.height = H * SCALE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.scale(SCALE, SCALE);
+  drawLeaderboardCard(ctx, input);
+
+  return await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((b) => resolve(b), 'image/png');
+  });
+}
+
+function drawLeaderboardCard(
+  ctx: CanvasRenderingContext2D,
+  input: LeaderboardShareCardInput,
+) {
+  const domain = input.domain ?? 'hue.gg';
+
+  ctx.fillStyle = COLORS.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const wash = ctx.createRadialGradient(W / 2, 0, 0, W / 2, 0, W * 0.7);
+  wash.addColorStop(0, 'rgba(255,255,255,0.05)');
+  wash.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, W, H);
+
+  drawLeaderboardHeader(ctx, input.participantCount);
+  drawLeaderboardRows(ctx, input.rows);
+  drawLeaderboardFooter(ctx, input.placement, domain);
+}
+
+function drawLeaderboardHeader(
+  ctx: CanvasRenderingContext2D,
+  participantCount: number,
+) {
+  // Wordmark — same as the duel card.
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = `500 44px ${FONT_SERIF}`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.fg;
+  const wordX = 64;
+  const wordY = 80;
+  ctx.fillText('hue', wordX, wordY);
+  const wordW = ctx.measureText('hue').width;
+  ctx.fillStyle = COLORS.dim;
+  ctx.fillText('.', wordX + wordW + 1, wordY);
+
+  // Right meta — MULTIPLAYER · N PLAYERS.
+  const rightX = W - 64;
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = `500 13px ${FONT_MONO}`;
+  ctx.textBaseline = 'top';
+  drawSpacedTextRight(
+    ctx,
+    `MULTIPLAYER · ${participantCount} PLAYERS`,
+    rightX,
+    56,
+    2.6,
+  );
+  ctx.fillStyle = COLORS.dimmer;
+  ctx.font = `500 11px ${FONT_MONO}`;
+  drawSpacedTextRight(ctx, 'A GAME OF COLOR MEMORY', rightX, 80, 2.4);
+}
+
+function drawLeaderboardRows(
+  ctx: CanvasRenderingContext2D,
+  rows: LeaderboardShareRow[],
+) {
+  // Layout the rows so they fit between header and footer (~140 → ~470).
+  // Row height shrinks for crowded matches; capped at 8 rows by the
+  // overall match cap, so we always have enough room.
+  const top = 144;
+  const bottom = 478;
+  const available = bottom - top;
+  const rowGap = 6;
+  const maxRowH = 60;
+  const minRowH = 38;
+  const computedH = (available - rowGap * (rows.length - 1)) / rows.length;
+  const rowH = Math.max(minRowH, Math.min(maxRowH, computedH));
+
+  const leftX = 80;
+  const rightX = W - 80;
+  // Three columns: rank (~80) · name (flex) · total (right-aligned)
+  const rankX = leftX + 26; // rank text center
+  const nameX = leftX + 76;
+  const totalX = rightX;
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const y = top + i * (rowH + rowGap);
+    const cy = y + rowH / 2;
+
+    // Subtle background tint for the current player — same idea as the
+    // live leaderboard screen, just stronger so it survives at thumbnail.
+    if (r.isMe) {
+      ctx.fillStyle = 'rgba(255,255,255,0.04)';
+      const rad = 8;
+      roundRect(ctx, leftX - 16, y, rightX - leftX + 32, rowH, rad);
+      ctx.fill();
+    }
+
+    // Hairline divider above all but the first row.
+    if (i > 0) {
+      ctx.strokeStyle = COLORS.hairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(leftX, y - rowGap / 2);
+      ctx.lineTo(rightX, y - rowGap / 2);
+      ctx.stroke();
+    }
+
+    // Citron dot for leader(s).
+    if (r.isLeader) {
+      ctx.fillStyle = '#d4e85e'; // tailwind 'citron'
+      ctx.beginPath();
+      ctx.arc(leftX + 4, cy, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Rank in Fraunces, tabular.
+    ctx.font = `500 ${Math.round(rowH * 0.46)}px ${FONT_SERIF}`;
+    ctx.fillStyle = COLORS.fg;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText(String(r.rank), rankX, cy);
+
+    // Name in Inter Tight. Truncate to fit if needed (with ellipsis).
+    ctx.font = `500 22px "Inter Tight", sans-serif`;
+    ctx.fillStyle = COLORS.fg;
+    ctx.textAlign = 'left';
+    const nameMax = totalX - nameX - 180; // leave space for total + YOU badge
+    let name = r.name;
+    while (ctx.measureText(name).width > nameMax && name.length > 1) {
+      name = name.slice(0, -1);
+    }
+    if (name !== r.name) name = name.slice(0, -1) + '…';
+    ctx.fillText(name, nameX, cy);
+    const nameW = ctx.measureText(name).width;
+
+    // "· YOU" suffix in mono dim.
+    if (r.isMe) {
+      ctx.font = `500 11px ${FONT_MONO}`;
+      ctx.fillStyle = COLORS.dim;
+      drawSpacedTextLeft(ctx, '· YOU', nameX + nameW + 10, cy + 6, 2.4);
+    }
+
+    // Total in Fraunces, right-aligned, tabular. Leader is bolder.
+    ctx.font = r.isLeader
+      ? `500 30px ${FONT_SERIF}`
+      : `500 28px ${FONT_SERIF}`;
+    ctx.fillStyle = COLORS.fg;
+    ctx.textAlign = 'right';
+    ctx.fillText(r.total.toFixed(1), totalX, cy);
+  }
+}
+
+function drawLeaderboardFooter(
+  ctx: CanvasRenderingContext2D,
+  placement: string,
+  domain: string,
+) {
+  // Bottom-left: placement headline, Fraunces. Bottom-right: domain.
+  const leftX = 64;
+  const baselineY = H - 56;
+
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.fg;
+  ctx.font = `500 76px ${FONT_SERIF}`;
+  ctx.fillText(placement, leftX, baselineY);
+
+  // Right: domain.
+  ctx.font = `500 13px ${FONT_MONO}`;
+  ctx.fillStyle = COLORS.dim;
+  drawSpacedTextRight(ctx, domain, W - 64, baselineY - 12, 2.4);
+}
+
+/* ----------------------------------------------------------------------- */
+/* Speedrun variant (solo, time-boxed)                                     */
+/* ----------------------------------------------------------------------- */
+
+export interface SpeedrunShareCardInput {
+  total: number;
+  roundCount: number;
+  best: number;
+  timeBudgetSec: number;
+  /** One guess color per round, in play order — the run's "shape". */
+  guesses: HSB[];
+  domain?: string;
+}
+
+/** Render the Speedrun share card. Same 1200×630 / 2× / editorial language;
+ *  the total is the hero, with a strip of per-round guess swatches reading as
+ *  the visual shape of the sprint (legible squares for a short run, tiny dots
+ *  for a long one). */
+export async function renderSpeedrunShareCard(
+  input: SpeedrunShareCardInput,
+): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+  await ensureFontsReady();
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W * SCALE;
+  canvas.height = H * SCALE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.scale(SCALE, SCALE);
+  drawSpeedrunCard(ctx, input);
+
+  return await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((b) => resolve(b), 'image/png');
+  });
+}
+
+function drawSpeedrunCard(
+  ctx: CanvasRenderingContext2D,
+  input: SpeedrunShareCardInput,
+) {
+  const domain = input.domain ?? 'hue.gg';
+
+  ctx.fillStyle = COLORS.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const wash = ctx.createRadialGradient(W / 2, 0, 0, W / 2, 0, W * 0.7);
+  wash.addColorStop(0, 'rgba(255,255,255,0.05)');
+  wash.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, W, H);
+
+  // Header — wordmark left, SPEEDRUN meta right.
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = `500 44px ${FONT_SERIF}`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.fg;
+  ctx.fillText('hue', 64, 80);
+  const wordW = ctx.measureText('hue').width;
+  ctx.fillStyle = COLORS.dim;
+  ctx.fillText('.', 64 + wordW + 1, 80);
+
+  const rightX = W - 64;
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = `500 13px ${FONT_MONO}`;
+  ctx.textBaseline = 'top';
+  drawSpacedTextRight(
+    ctx,
+    `SPEEDRUN · ${formatBudgetShort(input.timeBudgetSec)}`,
+    rightX,
+    56,
+    2.6,
+  );
+  ctx.fillStyle = COLORS.dimmer;
+  ctx.font = `500 11px ${FONT_MONO}`;
+  drawSpacedTextRight(ctx, 'A GAME OF COLOR MEMORY', rightX, 80, 2.4);
+
+  // Center — the total is the hero. Quiet "TOTAL" label above it.
+  ctx.font = `500 11px ${FONT_MONO}`;
+  ctx.fillStyle = COLORS.dimmer;
+  drawSpacedTextCentered(ctx, 'TOTAL', W / 2, 196, 3.0);
+
+  ctx.font = `500 132px ${FONT_SERIF}`;
+  ctx.fillStyle = COLORS.fg;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(input.total.toFixed(1), W / 2, 340);
+
+  // Per-round guess swatches — the "shape" of the run.
+  drawSpeedrunStrip(ctx, input.guesses, 400);
+
+  // Bottom-left stats; bottom-right domain.
+  const baselineY = H - 56;
+  ctx.font = `500 13px ${FONT_MONO}`;
+  ctx.fillStyle = COLORS.dim;
+  drawSpacedTextLeft(
+    ctx,
+    `${input.roundCount} ROUNDS · ${input.best.toFixed(1)}/10 BEST`,
+    64,
+    baselineY,
+    2.4,
+  );
+  drawSpacedTextRight(ctx, domain, rightX, baselineY - 12, 2.4);
+}
+
+function drawSpeedrunStrip(
+  ctx: CanvasRenderingContext2D,
+  guesses: HSB[],
+  topY: number,
+) {
+  const n = guesses.length;
+  if (n === 0) return;
+  const maxStripW = 980;
+  const gap = n > 24 ? 4 : 8;
+  // Size scales down with count: meaningful squares for a short run, tiny
+  // dots for a long one. Clamped so neither extreme breaks the strip.
+  const size = Math.max(
+    7,
+    Math.min(46, (maxStripW - gap * (n - 1)) / n),
+  );
+  const stripW = size * n + gap * (n - 1);
+  const startX = (W - stripW) / 2;
+  // Small swatches read better as dots than squares.
+  const radius = size < 16 ? size / 2 : 6;
+
+  for (let i = 0; i < n; i++) {
+    const x = startX + i * (size + gap);
+    ctx.fillStyle = hsbToHex(guesses[i].h, guesses[i].s, guesses[i].b);
+    roundRect(ctx, x, topY, size, size, radius);
+    ctx.fill();
+    ctx.strokeStyle = COLORS.border;
+    ctx.lineWidth = 1;
+    roundRect(ctx, x + 0.5, topY + 0.5, size - 1, size - 1, radius);
+    ctx.stroke();
+  }
 }
 
 function drawMatchFooter(

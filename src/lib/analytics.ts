@@ -16,7 +16,13 @@ export type AnalyticsEvent =
   | 'match_run_submitted'
   | 'match_complete_viewed'
   | 'match_new_match_clicked'
-  | 'match_share_clicked';
+  | 'match_share_clicked'
+  | 'match_closed_early'
+  | 'match_full_late_join_viewed'
+  | 'speedrun_started'
+  | 'speedrun_completed'
+  | 'speedrun_share_clicked'
+  | 'speedrun_replay_clicked';
 
 type EventProps = Record<string, string | number | boolean | null>;
 

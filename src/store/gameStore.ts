@@ -1,8 +1,13 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { HSB } from '../lib/color';
-import { generateRun } from '../lib/rng';
+import { generateRun, makeColorStream } from '../lib/rng';
 import { RUN_LENGTH } from '../lib/run';
+import {
+  DEFAULT_SPEEDRUN_BUDGET,
+  type SpeedrunRoundEntry,
+  type SpeedrunTimeBudget,
+} from '../lib/speedrun';
 import { scoreGuess, type RoundResult } from '../lib/scoring';
 import { getDailyRun, todayUTC } from '../lib/daily';
 import {
@@ -24,8 +29,11 @@ export type Phase =
   | 'lobby'
   | 'incoming'
   | 'matchResults'
-  | 'matchUnavailable';
-export type Mode = 'free' | 'daily' | 'match';
+  | 'matchUnavailable'
+  | 'matchFull'
+  | 'speedrun'
+  | 'speedrunResults';
+export type Mode = 'free' | 'daily' | 'match' | 'speedrun';
 export type ShrinkStyle = 'scale' | 'densify' | 'calm';
 
 export interface Settings {
@@ -93,6 +101,21 @@ interface GameState {
   run: RunState;
   settings: Settings;
 
+  // --- Speedrun (solo, time-boxed) ---
+  /** Time budget in seconds for the current/last sprint. */
+  speedrunTimeBudget: SpeedrunTimeBudget;
+  /** ms epoch the global clock started — set when the 3·2·1·GO countdown
+   *  ends; null before the clock is running. */
+  speedrunStartedAt: number | null;
+  /** Committed rounds this sprint, in play order. Unbounded. */
+  speedrunCompletedRounds: SpeedrunRoundEntry[];
+  /** Seed driving this sprint's deterministic color stream. */
+  speedrunSeed: string;
+  /** Current round's target, drawn from the stream. null outside speedrun. */
+  speedrunTarget: HSB | null;
+  /** Whether the sprint ended by auto-committing a mid-recall guess. */
+  speedrunTimedOut: boolean;
+
   startFreePlay: () => void;
   /** Start (or resume, or revisit) the Daily for the given UTC date.
    *  Defaults to today UTC. */
@@ -112,6 +135,9 @@ interface GameState {
   goToMatchResults: (matchId: string) => void;
   /** Show the friendly not-found / expired screen. */
   goToMatchUnavailable: (reason: 'not-found' | 'expired') => void;
+  /** Show the "match is full" screen for late joiners (link tap) or for
+   *  the loser of the last-slot race (post-submission). */
+  goToMatchFull: (matchId: string) => void;
   /** Back to the mode picker. */
   goToIntro: () => void;
   setGuess: (guess: HSB) => void;
@@ -119,6 +145,19 @@ interface GameState {
   advanceRound: () => void;
   /** From Summary's "Play free" CTA — always starts a fresh free run. */
   playAgain: () => void;
+  /** Begin a sprint: pick a seed + color stream, draw the first target, and
+   *  enter the Speedrun phase. The global clock does not start until
+   *  beginSpeedrunClock() (after the 3·2·1·GO countdown). */
+  startSpeedrun: (timeBudget: SpeedrunTimeBudget) => void;
+  /** Start the global countdown clock — called when 3·2·1·GO finishes. */
+  beginSpeedrunClock: () => void;
+  /** Commit the current round's guess: score it, append it, and draw the next
+   *  target. Used both for a normal "Lock it in" and for the timeout
+   *  auto-commit (the caller passes the live picker state either way). */
+  commitSpeedrunRound: (guess: HSB) => void;
+  /** End the sprint and route to results. `timedOutMidRecall` is true when the
+   *  clock expired while the player was on the picker (we auto-committed). */
+  endSpeedrun: (timedOutMidRecall: boolean) => void;
   updateSettings: (patch: Partial<Settings>) => void;
 }
 
@@ -149,6 +188,12 @@ function freshFreeSeed(): string {
 function dailySeedKey(dateKey: string): string {
   return `hue:daily:${dateKey}`;
 }
+
+// The live, deterministic color stream for the current sprint. Module-scoped
+// (like advanceToRecall below) because it's a closure — not serializable, and
+// not needed across reloads: a sprint is a single live session with no resume
+// semantics. startSpeedrun creates it; commitSpeedrunRound pulls from it.
+let speedrunStream: (() => HSB) | null = null;
 
 function persistDaily(
   date: string,
@@ -184,6 +229,12 @@ export const useGameStore = create<GameState>()(
       guess: { ...NEUTRAL_GUESS },
       result: null,
       run: EMPTY_RUN,
+      speedrunTimeBudget: DEFAULT_SPEEDRUN_BUDGET,
+      speedrunStartedAt: null,
+      speedrunCompletedRounds: [],
+      speedrunSeed: '',
+      speedrunTarget: null,
+      speedrunTimedOut: false,
       settings: {
         shrinkStyle: 'densify',
         shrinkDuration: 7,
@@ -349,7 +400,18 @@ export const useGameStore = create<GameState>()(
         });
       },
 
+      goToMatchFull: (matchId) => {
+        // Keep matchId so the Match Full screen can offer "View results"
+        // — that screen routes through to matchResults if the user opts in.
+        set({
+          phase: 'matchFull',
+          matchId,
+          matchUnavailableReason: null,
+        });
+      },
+
       goToIntro: () => {
+        speedrunStream = null;
         set({
           phase: 'intro',
           mode: 'free',
@@ -362,6 +424,9 @@ export const useGameStore = create<GameState>()(
           guess: { ...NEUTRAL_GUESS },
           result: null,
           run: EMPTY_RUN,
+          speedrunStartedAt: null,
+          speedrunTarget: null,
+          speedrunCompletedRounds: [],
         });
       },
 
@@ -423,10 +488,22 @@ export const useGameStore = create<GameState>()(
               roundScores: completedRun.results.map((r) => r.score),
               totalScore: completedRun.totalScore,
               gameData: { guesses: completedRun.results.map((r) => r.guess) },
-            }).then(async (id) => {
+            }).then(async (res) => {
+              if (res.status === 'match_full') {
+                // Lost the last-slot race. Re-route to the Match Full screen
+                // — the user can still see how the match went, but their
+                // own run isn't in it. Better than letting them sit on a
+                // waiting screen that will never advance.
+                track('match_full_late_join_viewed', {
+                  game_id: 'hue',
+                  cause: 'race_lost',
+                });
+                useGameStore.getState().goToMatchFull(matchId);
+                return;
+              }
+              if (res.status !== 'ok') return;
               // Match-run analytics. is_creator is derived from match.created_by;
               // we fetch lazily because the store doesn't carry that flag.
-              if (!id) return;
               const m = await getMatch(matchId);
               const isCreator = m ? m.createdBy === getPlayerId() : false;
               track('match_run_submitted', {
@@ -446,11 +523,11 @@ export const useGameStore = create<GameState>()(
                 gameData: {
                   guesses: completedRun.results.map((r) => r.guess),
                 },
-              }).then((id) => {
+              }).then((res) => {
                 // Capture the runId so "Challenge a friend" on Summary
-                // can attachRunToMatch. Null = backend unreachable; the
-                // button will gracefully disable.
-                if (id) set({ freeRunId: id });
+                // can attachRunToMatch. Anything other than 'ok' = backend
+                // unreachable; the button will gracefully disable.
+                if (res.status === 'ok') set({ freeRunId: res.runId });
               });
             } else if (mode === 'daily' && dailyDate) {
               void submitRun({
@@ -478,6 +555,96 @@ export const useGameStore = create<GameState>()(
       },
 
       playAgain: () => get().startFreePlay(),
+
+      // --- Speedrun ---
+
+      startSpeedrun: (timeBudget) => {
+        const seed = freshFreeSeed();
+        speedrunStream = makeColorStream(seed);
+        const firstTarget = speedrunStream();
+        set({
+          phase: 'speedrun',
+          mode: 'speedrun',
+          dailyDate: null,
+          dailyRevisit: false,
+          pastDailyDate: null,
+          matchId: null,
+          freeRunId: null,
+          // The standard round loop is inert during a sprint.
+          target: null,
+          result: null,
+          run: EMPTY_RUN,
+          guess: { ...NEUTRAL_GUESS },
+          speedrunTimeBudget: timeBudget,
+          speedrunStartedAt: null, // clock starts after the GO countdown
+          speedrunCompletedRounds: [],
+          speedrunSeed: seed,
+          speedrunTarget: firstTarget,
+          speedrunTimedOut: false,
+        });
+        track('speedrun_started', { time_budget_sec: timeBudget });
+      },
+
+      beginSpeedrunClock: () => set({ speedrunStartedAt: Date.now() }),
+
+      commitSpeedrunRound: (guess) => {
+        const { speedrunTarget, speedrunCompletedRounds } = get();
+        if (!speedrunTarget) return;
+        const result = scoreGuess(guess, speedrunTarget);
+        const entry: SpeedrunRoundEntry = {
+          guess,
+          target: speedrunTarget,
+          score: result.score,
+          deltaE: result.deltaE,
+        };
+        // Draw the next target on demand; fall back gracefully if the stream
+        // was somehow lost (e.g. a stray call after the session ended).
+        const nextTarget = speedrunStream ? speedrunStream() : speedrunTarget;
+        set({
+          speedrunCompletedRounds: [...speedrunCompletedRounds, entry],
+          speedrunTarget: nextTarget,
+          guess: { ...NEUTRAL_GUESS },
+        });
+      },
+
+      endSpeedrun: (timedOutMidRecall) => {
+        const {
+          speedrunCompletedRounds,
+          speedrunSeed,
+          speedrunTimeBudget,
+        } = get();
+        const totalScore = speedrunCompletedRounds.reduce(
+          (sum, r) => sum + r.score,
+          0,
+        );
+        speedrunStream = null;
+        set({ phase: 'speedrunResults', speedrunTimedOut: timedOutMidRecall });
+
+        track('speedrun_completed', {
+          time_budget_sec: speedrunTimeBudget,
+          rounds_completed: speedrunCompletedRounds.length,
+          total_score: Number(totalScore.toFixed(2)),
+          timed_out_mid_recall: timedOutMidRecall,
+        });
+
+        // Best-effort backend submission — same contract as other modes
+        // (BACKEND.md): failure never blocks UX. runs.ts stays game-agnostic;
+        // it sees mode='speedrun' as just another string.
+        void submitRun({
+          gameId: 'hue',
+          mode: 'speedrun',
+          seed: speedrunSeed,
+          roundScores: speedrunCompletedRounds.map((r) => r.score),
+          totalScore,
+          gameData: {
+            guesses: speedrunCompletedRounds.map((r) => r.guess),
+            targets: speedrunCompletedRounds.map((r) => r.target),
+            timeBudgetSec: speedrunTimeBudget,
+            roundsCompleted: speedrunCompletedRounds.length,
+            timedOutMidRecall,
+          },
+        });
+      },
 
       updateSettings: (patch) =>
         set((s) => ({ settings: { ...s.settings, ...patch } })),

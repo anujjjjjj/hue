@@ -9,12 +9,20 @@ import { Lobby } from './components/phases/Lobby';
 import { Incoming } from './components/phases/Incoming';
 import { MatchResults } from './components/phases/MatchResults';
 import { MatchUnavailable } from './components/phases/MatchUnavailable';
+import { MatchFull } from './components/phases/MatchFull';
+import { Speedrun } from './components/phases/Speedrun';
+import { SpeedrunResults } from './components/phases/SpeedrunResults';
 import { useGameStore, type Phase } from './store/gameStore';
 import { parseDeepLink, clearDeepLink } from './lib/deepLink';
 import { pruneOldDailies } from './lib/dailyStorage';
 import { track } from './lib/analytics';
 import { ensurePlayer, getPlayerId } from './lib/db/player';
-import { getMatch, getMatchRuns, isMatchExpired } from './lib/db/matches';
+import {
+  getMatch,
+  getMatchRuns,
+  isMatchExpired,
+  isMatchFull,
+} from './lib/db/matches';
 
 const CROSSFADE_MS = 560;
 // Results → Summary marks the shift from "a round" to "the whole run".
@@ -61,8 +69,23 @@ async function resolveMatchLink(matchId: string): Promise<void> {
   const myRun = runs.find((r) => r.playerId === myId);
   const wasCreator = match.createdBy === myId;
   track('match_link_opened', { game_id: 'hue', was_creator: wasCreator });
-  if (myRun || runs.length >= match.maxPlayers) {
+  if (myRun) {
+    // Already a participant — straight to the results screen, which will
+    // show the waiting state if others are still mid-run.
     store.goToMatchResults(matchId);
+    return;
+  }
+  if (isMatchFull(match, runs.length)) {
+    // Late joiner on a closed match. Spec §2: explicit acknowledgement
+    // screen before they see results — one tap so they understand why
+    // they're not in the leaderboard. The creator landing here would be
+    // odd (their attached run should make them a participant), but it
+    // can happen if the attach silently failed; route them the same way.
+    track('match_full_late_join_viewed', {
+      game_id: 'hue',
+      cause: 'link_open',
+    });
+    store.goToMatchFull(matchId);
     return;
   }
   if (wasCreator) {
@@ -94,6 +117,12 @@ function renderPhase(phase: Phase) {
       return <MatchResults />;
     case 'matchUnavailable':
       return <MatchUnavailable />;
+    case 'matchFull':
+      return <MatchFull />;
+    case 'speedrun':
+      return <Speedrun />;
+    case 'speedrunResults':
+      return <SpeedrunResults />;
   }
 }
 
